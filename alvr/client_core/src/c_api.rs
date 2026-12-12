@@ -19,7 +19,9 @@ use alvr_graphics::{
     StreamViewParams,
 };
 use alvr_packets::{ButtonEntry, ButtonValue, FaceData, TrackingData};
-use alvr_session::{CodecType, MediacodecPropType, MediacodecProperty, UpscalingConfig};
+use alvr_session::{
+    CodecType, MediacodecPropType, MediacodecProperty, PassthroughMode, UpscalingConfig,
+};
 use std::{
     cell::RefCell,
     ffi::{CStr, CString, c_char, c_void},
@@ -34,6 +36,12 @@ static HUD_MESSAGE: Mutex<String> = Mutex::new(String::new());
 static SETTINGS: Mutex<String> = Mutex::new(String::new());
 static SERVER_VERSION: Mutex<String> = Mutex::new(String::new());
 static DECODER_CONFIG_BUFFER: Mutex<Vec<u8>> = Mutex::new(vec![]);
+
+// Passthrough mode last pushed by the streamer (dashboard: Video > Passthrough, a real-time
+// setting). None while passthrough is off, before the first RealTimeConfig arrives, and after the
+// stream stops. It is applied to the decoded video in alvr_render_stream_opengl() and can be read
+// with alvr_get_passthrough_mode().
+static PASSTHROUGH_MODE: Mutex<Option<PassthroughMode>> = Mutex::new(None);
 
 // Core interface:
 
@@ -294,7 +302,11 @@ pub extern "C" fn alvr_poll_event(out_event: *mut AlvrEvent) -> bool {
                     enable_hdr: stream_config.negotiated_config.enable_hdr,
                 }
             }
-            ClientCoreEvent::StreamingStopped => AlvrEvent::StreamingStopped,
+            ClientCoreEvent::StreamingStopped => {
+                *PASSTHROUGH_MODE.lock() = None;
+
+                AlvrEvent::StreamingStopped
+            }
             ClientCoreEvent::Haptics {
                 device_id,
                 duration,
@@ -317,7 +329,11 @@ pub extern "C" fn alvr_poll_event(out_event: *mut AlvrEvent) -> bool {
                     },
                 }
             }
-            ClientCoreEvent::RealTimeConfig(_) => AlvrEvent::RealTimeConfig {},
+            ClientCoreEvent::RealTimeConfig(config) => {
+                *PASSTHROUGH_MODE.lock() = config.passthrough;
+
+                AlvrEvent::RealTimeConfig {}
+            }
         };
 
         unsafe { *out_event = event };
@@ -828,13 +844,60 @@ pub extern "C" fn alvr_render_stream_opengl(
                         },
                     },
                 ],
-                None,
+                PASSTHROUGH_MODE.lock().as_ref(),
                 // # Safety: the caller provides either null or a valid 2x2 centers array.
                 unsafe { foveation_center_shifts.as_ref() }
                     .map(|centers| centers.map(Vec2::from_array)),
             );
         }
     });
+}
+
+/// Passthrough mode currently set on the streamer (dashboard: Video > Passthrough).
+#[repr(u8)]
+pub enum AlvrPassthroughMode {
+    /// Passthrough is off, or no RealTimeConfig has been received yet.
+    Off = 0,
+    /// One constant transparency for the whole picture (the "Blend" mode).
+    Blend = 1,
+    /// Per-pixel transparency from an RGB key colour.
+    RgbChromaKey = 2,
+    /// Per-pixel transparency from an HSV key colour.
+    HsvChromaKey = 3,
+}
+
+/// Returns the passthrough mode last pushed by the streamer. It is a real-time setting, so poll
+/// it again whenever an ALVR_EVENT_REAL_TIME_CONFIG event arrives. When it is not Off,
+/// alvr_render_stream_opengl() writes transparency into the alpha channel of the swapchain
+/// textures, so they must have an alpha channel (RGBA8) and the app has to composite them over
+/// its own camera image.
+#[unsafe(no_mangle)]
+pub extern "C" fn alvr_get_passthrough_mode() -> AlvrPassthroughMode {
+    match &*PASSTHROUGH_MODE.lock() {
+        None => AlvrPassthroughMode::Off,
+        Some(PassthroughMode::Blend { .. }) => AlvrPassthroughMode::Blend,
+        Some(PassthroughMode::RgbChromaKey(_)) => AlvrPassthroughMode::RgbChromaKey,
+        Some(PassthroughMode::HsvChromaKey(_)) => AlvrPassthroughMode::HsvChromaKey,
+    }
+}
+
+/// Whether the colour in the swapchain textures is already multiplied by its alpha, which decides
+/// the blend function when compositing over a camera image: true means
+/// (ONE, ONE_MINUS_SRC_ALPHA), false means (SRC_ALPHA, ONE_MINUS_SRC_ALPHA). Always true for the
+/// chroma key modes; for Blend it follows the dashboard's "premultiplied alpha" setting. This is
+/// the same rule the OpenXR client uses for its projection layer. Meaningless while the mode is Off.
+#[unsafe(no_mangle)]
+pub extern "C" fn alvr_get_passthrough_premultiplied_alpha() -> bool {
+    matches!(
+        &*PASSTHROUGH_MODE.lock(),
+        Some(
+            PassthroughMode::Blend {
+                premultiplied_alpha: true,
+                ..
+            } | PassthroughMode::RgbChromaKey(_)
+                | PassthroughMode::HsvChromaKey(_)
+        )
+    )
 }
 
 // Decoder-related interface
